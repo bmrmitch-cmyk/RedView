@@ -1,94 +1,55 @@
 # redview_scraper.py
-import requests
-import xml.etree.ElementTree as ET
+import requests, xml.etree.ElementTree as ET, json, os, time
 from bs4 import BeautifulSoup
-from pyairtable import Table
-import time
 
-AIRTABLE_API_KEY = "YOUR_API_KEY"
-BASE_ID = "YOUR_BASE_ID"
-CREATORS_TABLE = "Creators"
-CONTENT_TABLE = "Content"
-COMMENTS_TABLE = "Comments"
+DATA_DIR = "redview_data"
 NUM_SITEMAPS = 39
 NSFWDOG_BASE = "https://nsfwdog.com"
 HEADERS = {"User-Agent": "RedViewBot/0.1"}
 
-def push_creator(name):
-    table = Table(AIRTABLE_API_KEY, BASE_ID, CREATORS_TABLE)
-    record = table.create({"Name": name})
-    return record["id"]
+if not os.path.exists(DATA_DIR): os.makedirs(DATA_DIR)
 
-def push_content(creator_id, post_data):
-    table = Table(AIRTABLE_API_KEY, BASE_ID, CONTENT_TABLE)
-    record = table.create({
-        "Creator": [creator_id],
-        "Title": post_data.get("title"),
-        "URL": post_data.get("url")
-    })
-    return record["id"]
+def save_json(name, data):
+    with open(os.path.join(DATA_DIR, name+".json"), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 
-def push_comment(content_id, comment_data):
-    table = Table(AIRTABLE_API_KEY, BASE_ID, COMMENTS_TABLE)
-    table.create({
-        "Content": [content_id],
-        "Author": comment_data.get("author"),
-        "Body": comment_data.get("body")
-    })
-
-def get_all_subreddit_urls():
-    all_urls = []
-    for i in range(1, NUM_SITEMAPS + 1):
-        sitemap_url = f"{NSFWDOG_BASE}/sitemap/subreddits/{i}.xml"
-        resp = requests.get(sitemap_url)
-        tree = ET.fromstring(resp.content)
-        for loc in tree.findall(".//{http://www.sitemaps.org/schemas/sitemap/0.9}loc"):
-            all_urls.append(loc.text)
+def get_subreddits():
+    urls=[]
+    for i in range(1,NUM_SITEMAPS+1):
+        r=requests.get(f"{NSFWDOG_BASE}/sitemap/subreddits/{i}.xml")
+        tree=ET.fromstring(r.content)
+        urls+=[loc.text for loc in tree.findall(".//{http://www.sitemaps.org/schemas/sitemap/0.9}loc")]
         time.sleep(0.1)
-    print(f"Total subreddits found: {len(all_urls)}")
-    return all_urls
+    return urls
 
-def scrape_nsfwdog_subreddit(subreddit_url):
-    resp = requests.get(subreddit_url, headers=HEADERS)
-    soup = BeautifulSoup(resp.text, "html.parser")
-    creator_name_el = soup.select_one("h1.creator-name")
-    followers_el = soup.select_one(".followers-count")
-    if not creator_name_el:
-        return
-    name = creator_name_el.text.strip()
-    creator_id = push_creator(name)
-    post_cards = soup.select(".post-card")
-    for post in post_cards:
-        title_el = post.select_one(".post-title")
-        post_url = post.get("href")
-        post_data = {"title": title_el.text.strip() if title_el else "Post", "url": post_url}
-        content_id = push_content(creator_id, post_data)
-        comment_blocks = post.select(".comment-body")
-        for c in comment_blocks:
-            author_el = c.select_one(".comment-author")
-            body_el = c.select_one(".comment-text")
-            if author_el and body_el:
-                push_comment(content_id, {"author": author_el.text.strip(), "body": body_el.text.strip()})
+def scrape_nsfwdog(url):
+    r=requests.get(url, headers=HEADERS)
+    s=BeautifulSoup(r.text,"html.parser")
+    name_el=s.select_one("h1.creator-name")
+    if not name_el: return
+    name=name_el.text.strip()
+    posts=[]
+    for p in s.select(".post-card"):
+        title_el=p.select_one(".post-title")
+        post_url=p.get("href")
+        comments=[{"author":c.select_one(".comment-author").text.strip(),
+                   "body":c.select_one(".comment-text").text.strip()}
+                  for c in p.select(".comment-body")
+                  if c.select_one(".comment-author") and c.select_one(".comment-text")]
+        posts.append({"title":title_el.text.strip() if title_el else "Post","url":post_url,"comments":comments})
+    save_json(name.replace("/","_"), {"creator":name,"posts":posts})
 
-def scrape_reddit(subreddit="cumsluts"):
-    url = f"https://www.reddit.com/r/{subreddit}/new/.json?limit=50"
-    data = requests.get(url, headers=HEADERS).json()
-    for post in data["data"]["children"]:
-        author = post["data"]["author"]
-        creator_id = push_creator(author)
-        push_content(creator_id, {"title": post["data"]["title"], "url": post["data"]["url"]})
-        time.sleep(0.5)
+def scrape_reddit(sub="cumsluts"):
+    r=requests.get(f"https://www.reddit.com/r/{sub}/new/.json?limit=50", headers=HEADERS).json()
+    save_json(f"reddit_{sub}", [{"author":p["data"]["author"], "title":p["data"]["title"], "url":p["data"]["url"]} for p in r["data"]["children"]])
 
 def main():
     scrape_reddit()
-    subreddit_urls = get_all_subreddit_urls()
-    for i, url in enumerate(subreddit_urls, 1):
-        print(f"Scraping {i}/{len(subreddit_urls)}: {url}")
-        try:
-            scrape_nsfwdog_subreddit(url)
-        except Exception as e:
-            print(f"Error scraping {url}: {e}")
+    for i,url in enumerate(get_subreddits(),1):
+        print(f"Scraping {i} of {NUM_SITEMAPS}: {url}")
+        try: scrape_nsfwdog(url)
+        except: pass
         time.sleep(0.5)
 
-if __name__ == "__main__":
+if __name__=="__main__":
     main()
